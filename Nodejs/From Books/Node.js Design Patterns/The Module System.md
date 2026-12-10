@@ -940,3 +940,64 @@ console.log(fs.readFileSync === readFileSync) // true
 
 > Note that `syncBultinESMExports` only work for built-in Node.js modules.
 
+# ESM and CommonJS differences and interoperability
+
+One difference is that you have to explicitly specify file extensions in imports with ESM, while file extensions are totally optional with CommonJS `require` function.
+
+## ESM runs in strict mode 
+
+ES modules rune implicitly in strict mode. This means that we don't have to explicitly add the `"use strict"` statements at the beginning of every file. Strict mode cannot be disabled. 
+
+## Missing references in ESM 
+
+In ESM, some important CommonJS references are not defined. These include `require`, `exports`, `module.exports`, `__filename`, and `__dirname`. If we try to use any of them within an ES module, since it also runs in strict mode, we will get a `ReferenceError`.
+
+In ESM, it is possible to get a reference to the current file URL by using the special object `import.meta`. Specifically, `import.meta.url` is a reference to the current module file in a format similar to `file:///path/to/current_module.js`. This value can be used to reconstruct `__filename` and `__dirname` in the form of absolute paths:
+
+```js
+import { fileURLToPath } from 'url'
+import { dirname } from 'path'
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = dirname(__filenam)
+```
+
+It is also possible to recreate the `require()` function as follows:
+
+```js
+import { createRequire } from 'module'
+const require = createRequire(import.meta.url)
+```
+
+It is also possible to recreate the `require()` function as follows:
+
+```js
+import { createRequire } from 'module'
+const require = createRequire(import.meta.url)
+```
+
+Now we can use `require()` to import functionality coming from CommonJS modules in the context of ES modules.
+
+In the global scope of an ES module, `this` is `undefined`, while in CommonJS, `this` is a reference to `exports`:
+
+```js
+// this.js - ESM
+console.log(this) // undefined
+```
+
+```js
+// this.cjs - CommonJS 
+console.log(this === exports) // true
+```
+
+## Interoperability
+
+We discussed in the previous section how to import CommonJS modules in ESM by using the `module.createRequire` function. It is also possible to import CommonJS modules from ESM by using the standard `import` syntax. This is only limited to default exports, though:
+
+```js
+import packageMain from 'commonjs-package' // works 
+import { method } from 'commonjs-package' // errors 
+```
+
+Unfortunately, it is not possible to import ES modules from CommonJS modules. 
+
+
