@@ -54,3 +54,46 @@ after
 
 ### Asynchronous CPS 
 
+Let's consider a case where the `addCps()` function is asynchronous:
+
+```js
+function additionAsync (a, b, callback) {
+	setTimeout(() => callback(a, + b), 100)
+}
+```
+
+We used `setTimeout()` to simulate an asynchronous invocation of the callback, `setTimeout()` adds a task to the event queue that is executed after the given number of milliseconds. 
+
+```js
+console.log('before')
+addCps(1, 2, result => console.log(`Result: ${result}`))
+console.log('after')
+```
+
+Output: 
+
+```
+before 
+after 
+Result: 3
+```
+
+Since `setTimeout()` triggers an asynchronous operation, it doesn't wait for the callback to be executed; instead, it returns immediately, giving the control back to `additionAsync()`, and then back again to its caller. 
+
+![](../../../assets/Pasted%20image%2020261215224824.png)
+
+### Non-CPS callbacks 
+
+There are several circumstances in which the presence of a callback argument might make us think that a function is asynchronous or is using a CPS. That's not always true. Let's take, for example, the `map()` method of an Array object:
+
+```js
+const result = [1, 5, 7].map(el => el - 1)
+console.log(result) // [0, 4, 6]
+```
+
+Clearly, the callback is used just to iterate over the elements of the array, and not to pass the result of the operation. The difference from CPS callback is that CPS callback will not return the result but call the callback instead.
+
+## Synchronous or asynchronous?
+
+### An unpredictable function 
+
