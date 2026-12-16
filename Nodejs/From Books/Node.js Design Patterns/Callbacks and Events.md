@@ -97,3 +97,129 @@ Clearly, the callback is used just to iterate over the elements of the array, an
 
 ### An unpredictable function 
 
+You shouldn't have a API that behaves synchronously under certain conditions and asynchronously under others. Here's a code example:
+
+```js
+import { readFile } from "fs";
+
+const cache = new Map();
+
+function inconsistentRead(filename, cb) {
+  if (cache.has(filename)) {
+    // invoked synchronously
+    cb(cache.get(filename));
+  } else {
+    // asynchronous function
+    readFile(filename, "utf8", (err, data) => {
+      cache.set(filename, data);
+      cb(data);
+    });
+  }
+}
+```
+
+### Unleashing Zalgo 
+
+Zalgo is what you get when a function behaves **synchronously in some cases and asynchronously in others**
+
+Now, let's discuss how the use of above defined unpredictable function can easily break the application. Consider the following code:
+
+```js
+function createFileReader(filename) {
+  const listeners = [];
+  inconsistentRead(filename, (value) => {
+    listeners.forEach((listener) => listener(value));
+  });
+  return { onDataReady: (listener) => listeners.push(listener) };
+}
+```
+
+Let's see how to use the `createFileReader()` function:
+
+```js
+const reader1 = createFileReader("data.txt");
+reader1.onDataReady((data) => {
+  console.log(`First call data: ${data}`);
+  // ...sometime later we try to read again from
+  // the same file
+  const reader2 = createFileReader("data.txt");
+  reader2.onDataReady((data) => {
+    console.log(`Second call data: ${data}`);
+  });
+});
+```
+
+The preceding code will print the following:
+
+```
+First call data: some data 
+```
+
+As you can see, the callback of the second reader is never invoked, Let's see why:
+
+**What happens with reader1**
+
+- The first time, the file is not in the cache.
+- So `inconsistentRead` has to go and read the file, which takes some time.
+- Meanwhile, the code keeps moving. `createFileReader` finishes, and you add your listener with `onDataReady`.
+- When the file finally loads, your listener is already waiting, so it gets called. It prints "First call data".
+
+**What happens with reader2**
+
+- The second time, the file is already in the cache.
+- So `inconsistentRead` doesn't wait. It gives you the data **instantly**, before `createFileReader` has even finished.
+- At that moment, nobody has added a listener yet, so the data is sent to nobody.
+- After that, `createFileReader` finishes and you add your listener, but it's too late. The data has already gone by, and it will never be sent again.
+
+### Using synchronous APIs
+
+The lesson to learn from *Unleashing Zalgo* is that either your API should be fully synchronous or asynchronous. 
+
+In the above example, you could have used `fs.readFileSync()` function in place of its asynchronous counterpart. The code would become as follows:
+
+```js
+import { readFileSync } from "fs";
+
+const cache = new Map();
+
+function consistentReadSync(filename) {
+  if (cache.has(filename)) {
+    return cache.get(filename);
+  } else {
+    const data = readFileSync(filename, "utf-8");
+    cache.set(filename, data);
+    return data;
+  }
+}
+```
+
+### Guaranteeing asynchronicity with deferred execution 
+
+Another alternative for fixing our `inconsistentRead()` function is to make it purely asynchronous. The trick here is to schedule the synchronous callback invocation to be executed "in the future" instead of it being run immediately in the same event loop cycle. In Node.js, this is possible with `process.nextTick()`, which defers the execution of a function after the currently running operation completes. 
+
+Our above function can be made asynchronous as follows:
+
+```js
+import { readFile } from "fs";
+
+const cache = new Map();
+
+function consistentReadSync(filename) {
+  if (cache.has(filename)) {
+    process.nextTick(() => {
+      return cache.get(filename);
+    });
+  } else {
+    readFile(filename, (err, data) => {
+      if (err) throw err;
+      cache.set(filename, data);
+      return data;
+    });
+  }
+}
+```
+
+To know more about `nextTick`, refer here: [[../../Node.js Event Loop.md#|Node.js Event Loop]]
+## Node.js callback conventions 
+
+### The callback comes last
