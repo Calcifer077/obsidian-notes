@@ -222,4 +222,101 @@ function consistentReadSync(filename) {
 To know more about `nextTick`, refer here: [[../../Node.js Event Loop.md#|Node.js Event Loop]]
 ## Node.js callback conventions 
 
+There are some conventions  followed by Node.js core API, and also by majority of the userland modules and applications when it comes to CPS APIs and callbacks.
+
 ### The callback comes last
+
+The standard convention is that when a function accepts a callback as input, this has to be passed as the last argument. It is true even in the presence of optional arguments. The reason for this convention is that the function call is more readable in case the callback is defined in place. 
+
+```
+readFile(filename, [options], callback)
+```
+
+### Any error always comes first 
+
+In CPS, errors are propagated like any other type of result, which means using callbacks. In Node.js, any *error* produced by a CPS function is *always passed as the first argument of the callback*, and any actual result is passed starting from the second argument. If the operation succeeds without errors, the first argument will be `null` or `undefined`. 
+
+```js
+readFile('foo.txt', 'utf-8', (err, data) => {
+	if(err) {
+		handleError(err)
+	} else {
+		processData(data)
+	}
+})
+```
+
+It is best practice to always check for the presence of an error. 
+
+### Propagating errors 
+
+Propagating errors in synchronous, direct style functions is done with the well-known `throw` statement, which causes the error to jump up  in the call stack until it is caught.
+
+In asynchronous CPS, however, proper error propagation is done by simply passing the error to the next callback in the chain. The typical pattern looks as follows:
+
+```js
+import { readFile } from "fs";
+function readJSON(filename, callback) {
+  readFile(filename, "utf8", (err, data) => {
+    let parsed;
+    if (err) {
+      // propagate the error and exit the current function
+      return callback(err);
+    }
+    try {
+      // parse the file contents
+      parsed = JSON.parse(data);
+    } catch (err) {
+      // catch parsing errors
+      return callback(err);
+    }
+    // no errors, propagte just the data
+    callback(null, parsed);
+  });
+}
+```
+
+Use `callback` to propagate errors in asynchronous operations. If we have some synchronous operation, use a `try...catch` block around it, and than use the `callback` to propagate the error. Lastly, if everything goes well, invoke `callback` with `null` as the first argument to indicate that there are no errors. 
+
+We refrained from invoking `callback` from within the `try` block. This is because doing so would catch any error thrown from the execution of the callback itself.
+
+### Uncaught exceptions 
+
+Sometimes, it can happen that an error is thrown and not caught within the callback of an asynchronous function. This could happen if, for example, we had forgotten to surround `JSON.parse()` with a `try...catch` statement in the `readJSON()` function we defined above. Throwing an error inside an asynchronous callback would cause the error to jump up the event loop. Node will print the stack trace and crash the process (exit code 1). 
+
+To demonstrate this, remove the `try...catch` block surrounding `JSON.parse()` from the `readJSON()` function we defined above:
+
+```js
+function readJSONThrows (filename, callback) {
+	readFile(filename, 'utf-8', (err, data) => {
+		if(err) {
+			return callback(err)
+		}
+		callback(null, JSON.parse(data))
+	})
+}
+```
+
+If there is any error in `JSON.parse`, we don't have any way of catching that. If you try to parse any invalid JSON file with it, it will result in the application being abruptly terminated. The exception will travel from our callback, up the call stack, and then straight into the event loop. 
+
+This means that wrapping the invocation of `readJSONThrows()` with a `try...catch` block will not work.
+
+As mentioned previously, the application will abort the moment an exception reaches the event loop. However, we still have the chance to perform some cleanup or logging before the application terminates. When this happens, Node.js will emit a special event called `uncaughtException`, just before exiting the process. The following code shows a sample use case:
+
+```js
+process.on("uncaughtException", (err) => {
+  console.error("There was an uncaught error", err);
+  process.exit(1); //mandatory (as per the Node.js docs)
+});
+```
+
+The last line `process.exit(1)` is mandatory, otherwise your application would still be running. If you don't do so, you application might be inconsistent. For example, there might still be incomplete I/O requests running. That's why it is always advised, especially in production, to never leave the application running after an uncaught exception is received. Instead, the process should exit immediately (can do after some cleanup). This is also known as **fail-fast** approach.
+
+# The Observer pattern 
+
+The Observer pattern defines an object (called subject) that can notify a set of observers (or listeners) when a change in its state occurs. 
+
+The main difference from the callback pattern is that the subject can actually notify multiple observers, while a traditional CPS callback will usually propagate its result to only one listener, the callback.
+
+## The EventEmitter 
+
