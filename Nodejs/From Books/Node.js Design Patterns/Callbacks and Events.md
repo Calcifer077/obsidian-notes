@@ -320,3 +320,129 @@ The main difference from the callback pattern is that the subject can actually n
 
 ## The EventEmitter 
 
+The Observer pattern is built into the core and is available through the `EventEmitter` class. The `EventEmitter` class allows us to register one or more functions as listeners, which will be invoked when a particular event type is fired.
+
+![](../../../assets/Pasted%20image%2020261218180838.png)
+
+The `EventEmitter` is exported from the `events` core module. The following code shows how we can obtain a reference to it:
+
+```js
+import { EventEmitter } from 'events'
+const emitter = new EventEmitter()
+```
+
+The essential methods of the `EventEmitter` are as follows:
+
+- `on(event, listener)`: This method allows us to register a new listener (a function) for the given event type (a string)
+- `once(event, listener`: This method registers a new listener, which is then removed after the event is emitted for the first time.
+- `emit(event, [args1], [...])`: This method produces a new event and provides additional arguments to be passed to the listeners.
+- `removeListener(event, listener)`: This method removes a listener for the specified event type.
+
+All the preceding methods will return the `EventEmitter` instance to allow chaining. The `listener` function has the signature `function([arg1], [...])`, so it simply accepts the arguments provided at the moment the event is emitted.
+
+## Creating and using the EventEmitter 
+
+Let's now see how we can use an `EventEmitter` in practice. The simplest way is to create a new instance and use it immediately.
+
+```js
+import { EventEmitter } from "events";
+import { readFile } from "fs";
+
+function findRegex(files, regex) {
+  const emitter = new EventEmitter();
+  for (const file of files) {
+    readFile(file, "utf8", (err, content) => {
+      if (err) {
+        return emitter.emit("error", err);
+      }
+
+      emitter.emit("fileread", file);
+      const match = content.match(regex);
+      if (match) {
+        match.forEach((elem) => emitter.emit("found", file, elem));
+      }
+    });
+  }
+  return emitter;
+}
+```
+
+The function we just defined returns an `EventEmitter` instance that will produce three events:
+- `fileread`, when a file is being read 
+- `found`, when a match has been found 
+- `error`, when an error occurs during reading the file 
+
+Let's see how we can use this function:
+
+```js
+findRegex(["file1.txt", "file2.txt"], /some-regex/g)
+  .on("fileread", (file) => console.log(`Read file: ${file}`))
+  .on("found", (file, match) => console.log(`Found match in ${file}: ${match}`))
+  .on("error", (err) => console.error(`Error: ${err.message}`));
+```
+
+In the above code, we just register listeners for each of the three event types.
+
+## Propagating errors 
+
+As with callbacks, the `EventEmitter` can't just `throw` an exception when an error condition occurs. Instead, the convention is to emit a special event, called `error`, and pass an `Error` object as an argument. 
+
+## Making any object observable 
+
+Normally, you wouldn't just use `EventEmitter` on its own. Instead, you would see it being extended by other classes. This enables a class to inherit the capabilities of the `EventEmitter`.
+
+```js
+import { EventEmitter } from "events";
+import { readFile } from "fs";
+
+class FindRegex extends EventEmitter {
+  constructor(regex) {
+    super();
+    this.regex = regex;
+    this.files = [];
+  }
+
+  addFile(file) {
+    this.files.push(file);
+    return this;
+  }
+
+  find() {
+    for (const file of this.files) {
+      readFile(file, "utf8", (err, content) => {
+        if (err) {
+          return this.emit("error", err);
+        }
+        this.emit("fileread", file);
+        const match = content.match(this.regex);
+        if (match) {
+          match.forEach((elem) => this.emit("found", file, elem));
+        }
+      });
+    }
+    return this;
+  }
+}
+```
+
+> Always remember to use `super()` in the constructor to initialize the `EventEmitter` internals. 
+
+The following is an example of how to use the `FindRegex` class we just defined:
+
+```js
+const findRegexInstance = new FindRegex(/hello \w+/);
+findRegexInstance
+  .addFile("fileA.txt")
+  .addFile("fileB.json")
+  .find()
+  .on("found", (file, match) =>
+    console.log(`Matched "${match}" in file 
+${file}`),
+  )
+  .on("error", (err) => console.error(`Error emitted ${err.message}`));
+```
+
+You will now notice how the `FindRegex` object also provides the `on()` method, which is inherited from the `EventEmitter`. 
+
+## EventEmitter and memory leaks 
+
