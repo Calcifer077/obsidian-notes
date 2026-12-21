@@ -446,3 +446,17 @@ You will now notice how the `FindRegex` object also provides the `on()` method, 
 
 ## EventEmitter and memory leaks 
 
+When subscribing to events with a long life span, it is extremely important that we **unsubscribe** our listeners once they are no longer needed. This allows us to release the memory used by the objects in a listener's scope and prevent **memory leaks**. Unreleased `EventEmitter` listeners are the main source of memory leaks in Node.js.
+
+A memory leak is a software defect whereby memory that is no longer needed is not released, causing the memory usage of an application to grow indefinitely. For example, consider the following code:
+
+```js
+const thisTakesMemory = 'A big string...'
+const listener = () => {
+	console.log(thisTakesMemory)
+}
+```
+
+The variable `thisTakesMemory` is referenced in the listener and therefore its memory is retained until the listener is released from `emitter`, or until `emitter` itself is garbage collected, which can only happen when there are no more active references to it, making it unreachable.
+
+This means that if an `EventEmitter` remains reachable for the entire duration of the application, all its listeners do too, and with them all the memory they reference. 
