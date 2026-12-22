@@ -459,4 +459,72 @@ const listener = () => {
 
 The variable `thisTakesMemory` is referenced in the listener and therefore its memory is retained until the listener is released from `emitter`, or until `emitter` itself is garbage collected, which can only happen when there are no more active references to it, making it unreachable.
 
-This means that if an `EventEmitter` remains reachable for the entire duration of the application, all its listeners do too, and with them all the memory they reference. 
+This means that if an `EventEmitter` remains reachable for the entire duration of the application, all its listeners do too, and with them all the memory they reference. If for example, we register a listener to a "permanent" `EventEmitter` at every incoming HTTP request and never release it, then we are causing a memory leak. The memory will grow indefinitely, eventually crashing the application. To prevent such a situation, we can release the listener with the `removeListener()` method of the `EventEmitter`:
+
+```js
+emitter.removeListener('an_event', listener)
+```
+
+When the count of listeners registered to an event exceeds a specific amount (by default 10), the `EventEmitter` will produce a warning. We can adjust this limit by using the `setMaxListeners()` method of `EventEmitter`. 
+
+We can also use `once(event, listener)` instead of `on(event, listener)` to automatically unregister a listener after the event is received for the first time. However, if the event we specify is never emitted, then the listener is never released, causing a memory leak.
+
+## Synchronous and asynchronous events 
+
+As with callbacks, events can also be emitted synchronously and asynchronously. It is crucial that we never mix the two approaches in the same `EventEmitter`, but even more importantly, we should never emit the same type using a mix of synchronous and asynchronous code. 
+
+## EventEmitter versus callbacks 
+
+A common dilemma when defining an asynchronous API is deciding whether to use an `EventEmitter` or simply accept a callback. The general differentiating rule is semantic: callbacks should be used when a result must be returned in an asynchronous way, while events should be used when there is a need to communicate that something has happened. 
+
+You can achieve the same thing using both. Consider the following code as an example:
+
+```js 
+import { EventEmitter } from "events";
+
+function helloEvents() {
+  const eventEmitter = new EventEmitter();
+  setTimeout(() => eventEmitter.emit("complete", "hello world"), 100);
+  return eventEmitter;
+}
+
+function helloCallback(cb) {
+  setTimeout(() => cb(null, "hello world"), 100);
+}
+
+helloEvents().on("complete", (message) => {
+  console.log(message);
+});
+
+helloCallback((err, message) => console.log(message));
+```
+
+The two functions `helloEvents()` and `helloCallback` can be considered equivalent in terms of functionality. The first communicates the completion of the timeout using an event, while the second uses a callback. But what really differentiates them is the readability, the semantics, and the amount of code that is required for them to be implemented or used. 
+
+Below are some hints, which you can use to decide which method to use:
+
+- The `EventEmitter` should be used when the same event can occur multiple times, or may not occur at all. A callback, in fact, is expected to be invoked exactly once, whether the operation is successful or not. 
+- An API that uses callbacks can notify only one particular callback, while using an `EventEmitter` allows us to register multiple listeners for the same event. 
+
+## Combining callbacks and events
+
+There are some particular circumstances where the `EventEmitter` can be used in conjunction with a callback.
+
+One example of this pattern is offered by the `glob` package, a library that performs glob-style file searches. The main entry point of the module is the function it exports, which has the following signature:
+
+```js
+const eventEmitter = glob(pattern, [options], callback)
+```
+
+The function takes a `pattern` as the first argument, a set of `options`, and a `callback` that is invoked with the list of all the files matching the provided pattern. At the same time, the function returns an `EventEmitter`, which provides a more fine-grained report about the state of the search process. For example, it is possible to be notified in real time when a match occurs by listening to the `match` event, to obtain the list of all the matched files with the `end` event, or to know whether the process was manually aborted by listening to the `abort` event. The following code shows what this looks like in practice:
+
+```js
+import glob from "glob";
+
+glob("data/*.txt", (err, files) => {
+  if (err) {
+    return console.error(err);
+  }
+  console.log(`All files found: ${JSON.stringify(files)}`);
+}).on("match", (match) => console.log(`Match found: ${match}`));
+```
