@@ -190,3 +190,116 @@ Hinted handoff works best if the system membership churn (to stir) is low and no
 To detect the inconsistencies between replicas faster and to minimize the amount of transferred data, **`Dynamo`** uses Merkle trees. A Merkle tree is a hash tree where leaves are hashes of the value of individual keys. Parent nodes higher in the tree are hashes of their respective children. The principle advantage of Merkle tree is that each branch of the tree can be checked independently without requiring nodes to download the entire tree or the entire data set.  Moreover, Merkle trees help in reducing the amount of data that needs to be transferred while checking for inconsistencies among replicas. For instance, if the hash values of the root of two trees are equal, then the values of the leaf nodes in the tree are equal and the nodes require no synchronization. If not, it implies that the values of some replicas are different. In such cases, the nodes may exchange the hash values of children and the process continues until it reaches the leaves of the trees, at which point the hosts can identify the keys that are “out of sync”. Merkle trees minimize the amount of data that needs to be transferred for synchronization and reduce the number of disk reads performed during the anti-entropy process.
 
 **`Dynamo`** uses Merkle trees for anti-entropy as follows: Each node maintains a separate Merkle tree for each key range (the set of keys covered by a virtual node) it hosts. This allows nodes to compare whether the keys withing a key range are up-to-date. In this scheme, two nodes exchange the root of the Merkle tree corresponding to the key ranges that they host in common. Subsequently, using the tree traversal scheme described above the nodes determine if they have any differences and perform the appropriate synchronization action. The disadvantage with this scheme is that many key ranges change when a node joins or leaves the system thereby requiring the tree(s) to be recalculated. This issue is addressed in the following sections. 
+
+### 4.8 Membership and Failure Detection 
+
+#### 4.8.1 Ring Membership
+
+In Amazon's environment node outages (due to failures and maintenance tasks) are often transient but may last for extended intervals. A node outage rarely signifies a permanent departure and therefore should not result in rebalancing of the partition assignment or repair of the unreachable replicas. Similarly, manual error could result in the unintentional startup of new **`Dynamo`** nodes. For these reasons, it was deemed appropriate to use an explicit mechanism to initiate the addition and removal of nodes from a **`Dynamo`** ring. An administrator uses a command line tool or a browser to connect to a **`Dynamo`** node and issue a membership change to join a node to a ring or remove a node from a ring. A gossip based protocol propagates membership changes and maintains an eventually consistent view of membership. Each node contacts a peer chosen at random every second and the two nodes efficiently reconcile their persisted membership change histories. 
+
+When a node starts for the first time, it chooses its set of tokens (virtual nodes in the consistent hash space) and maps nodes to their respective token sets. The mapping is persisted on disk and initially contains only the local node and token set. The mappings stored at different **`Dynamo`** nodes are reconciled during the same communication exchange that reconciles the membership change histories. Therefore, partitioning and placement information also propagates via the gossip-based protocol and each storage node is aware of the token ranges handled by its peers. This allows each node to forward a key's read/write operations to the right set of nodes directly. 
+
+> A **gossip-based protocol** (also called an epidemic protocol) is a decentralized peer-to-peer communication method where nodes periodically exchange state with a few randomly chosen peers spreading updates the way rumors or infections propagate without relying on a central coordinator. 
+
+#### 4.8.2 External Discovery 
+
+The mechanism described above could temporarily result in a logically partitioned **`Dynamo`** ring. For example, the administrator could contact node `A` to join the ring, then contact node `B` to join the ring. In this scenario, nodes `A` and `B` would each consider itself a member of the ring, yet neither would be immediately aware of the other. To prevent logical partitions, some **`Dynamo`** nodes play the role of seeds. Seeds are well-known nodes that every node knows about, so that all nodes have a common place to exchange membership information.
+
+#### 4.8.3 Failure Detection 
+
+Failure detection in **`Dynamo`** is used to avoid attempts to communicate with unreachable peers during `get()` and `put()` operations and when transferring partitions (moving the data for a key range from one server to another) and hinted replicas.
+
+**How are failures detected?**
+
+Node `A` may consider node `B` failed if node `B` does not respond to node `A`'s messages (even if `B` is responsive to node `C`'s messages). In the presence of a steady rate of client requests generating inter-node communication in the **`Dynamo`** ring, a node `A` quickly discovers that a node `B` is unresponsive when `B` fails to respond to a message; Node `A` then uses alternate nodes to service requests that map to `B`'s partitions; `A` periodically retries `B` to check for the latter's recovery. In the absence of client requests to drive traffic between two nodes, neither node really needs to know whether the other is reachable and responsive.
+
+Decentralized failure detection protocols use a simple gossip-style protocol that enables each node in the system to learn about the arrival (or departure) of other nodes. 
+
+### 4.9 Adding/Removing Storage Nodes 
+
+When a new node (say `X`) is added into the system, it gets assigned a number of tokens (virtual node positions) that are randomly scattered on the ring. For every key range that is assigned to node `X`, there may be a number of nodes that are currently in charge of handling keys that fall within its token range. These nodes will transfer the relevant data to `X` so the new node can server traffic for its assigned slices. Token-to-node mappings are persisted and propagated via the gossip protocol. When a node is removed the same steps are followed in reverse order. 
+
+## 5. Implementation 
+
+In **`Dynamo`**, each storage node has three main software components: request coordination, membership and failure detection, and a local persistence engine. All these components are implemented in Java. 
+
+**`Dynamo`**'s local persistence component allows for different storage engines to be plugged in. Users can plug in any storage engine according to their needs. 
+
+The request coordination component is built on top of an event-driven messaging substrate where the message processing pipeline is split into multiple stages similar to the SEDA architecture. All communications are implemented using Java NIO channels. The coordinator executes the read and write requests on behalf of clients by collecting data from one or more nodes (in the case of reads) or storing data at one or more nodes (for writes). Each client request results in the creation of a state machine on the node that received the client request. The state machine contains all the logic for identifying the nodes responsible for a key, sending the requests, waiting for responses, potentially doing retries, processing the replies and packaging the response to the client. Each state machine handles exactly one client request. For instance, a read operation implements the following state machine: (i) send read requests to the nodes, (ii) wait for minimum number of required responses, (iii) if too few replies were received within a given time bound, fail the request, (iv) otherwise gather all the data versions and determine the ones to be returned and (v) if versioning is enabled, perform syntactic reconciliation and generate an opaque write context that contains the vector clock that subsumes all the remaining versions.
+
+After the read response has been returned to the caller the state machine waits for a small period of time to receive any outstanding responses. If stale versions were returned in any of the responses, the coordinator updates those nodes with the latest version. This process is called _read repair_ because it repairs replicas that have missed a recent update at an opportunistic time and relieves the anti-entropy protocol from having to do it.
+
+Write requests are coordinated by one of the top `N` nodes in the preference list. Although it is desirable always to have the first node among the top `N` to coordinate the writes thereby serializing all writes at a single location but this approach will lead to uneven load distribution. To counter this, any of the top `N` nodes in the preference list is allowed to coordinate the writes. In particular, since each write usually follows a read operation, the coordinator for a write is chosen to be the node that replies fastest to the previous read operation. 
+
+## 6. Experiences & Lessons Learned 
+
+**`Dynamo`** is used by several services with different configurations. These instances differ by their version reconciliation logic, and read/write quorum characteristics. The following are the main patterns in which **`Dynamo`** is used:
+
+- *Business logic specific reconciliation*: Each data object is replicated across multiple nodes. In case of divergent versions, the client application performs its own reconciliation logic. 
+- *Timestamp based reconciliation*: In case of divergent versions, **`Dynamo`** performs simple timestamp based reconciliation logic of "last write wins"; i.e., the object with the largest physical timestamp value is chosen as the correct version. The service that maintains customer's session information is a good example of a service that uses this mode. 
+- *High performance read engine*: While **`Dynamo`** is built to be an "always writeable" data store, a few services are turning its quorum characteristics and using it as a high performance read engine. Typically, these services have a high read request rate and only a small number of updates. In this configuration, typically `R` is set to be $1$ and `W` to be `N`. 
+
+The main advantage of **`Dynamo`** is that its client applications can tune the values of `N`, `R` and `W` to achieve their desired levels of performance, availability and durability. For instance, the value of `N` determines the durability of each object. A typical value of `N` used by **`Dynamo`**'s users is $3$.
+
+The values of `W` and `R` impact object availability, durability and consistency. For instance, if `W` is set to $1$, then the system will never reject a write request as long as there is at least one node in the system that can successfully process a write request. However, lower values of `W` and `R` can increase the risk of inconsistency as write requests are deemed successful and returned to the clients even if they are not processed by a majority of the replicas. This also introduces a vulnerability window for durability when a write request is successfully returned to the client even though it has been persisted at only a small number of nodes. 
+
+The common (`N`, `R`, `W`) configuration used by several instances of **`Dynamo`** is ($3$, $2$, $2$). 
+
+### 6.1 Balancing Performance and Durability
+
+**`Dynamo`** needs to be highly available data store without compromising anything on performance. A typical SLA required of services that use **`Dynamo`** is that 99.9$\%$ of the read and write requests execute within 300ms. 
+
+This is achievable using standard commodity hardware. 
+
+![](../../assets/Pasted%20image%2020261228151247.png)
+
+Both the read and write response time depends on the slowest of the nodes. Above you see a diurnal pattern, like it goes up and down according to the time of day. 
+
+While this level of performance is acceptable for a number of services, a few customer-facing services required higher levels of performance. For these services, **`Dynamo`** provides the ability to trade-off durability guarantees for performance. In the optimization, each storage node maintains an object buffer in its main memory. Each write operation is stored in the buffer and gets periodically written to storage by a _writer thread_. In this scheme, read operations first check if the requested key is present in the buffer. If so, the object is read from the buffer instead of the storage engine. 
+
+But this schema trades durability for performance. In case of server crash, everything in a buffer will be lost. To reduce the durability risk, the write operation is refined to have the coordinator choose one out of the `N` replicas to perform a "durable write". One writes on the disk whereas other writes in their buffer and since the coordinator waits only for `W` responses, the performance of the write operation is not affected by the performance of the durable write operation performed by a single replica. Buffer writes will reach the required number of `W` responses and disk write can happen in the background. 
+
+### 6.2 Ensuring Uniform Load distribution 
+
+**`Dynamo`** uses consistent hashing to partition its key space across its replicas and to ensure uniform load distribution. A uniform key distribution can help us achieve uniform load distribution assuming the access distribution of keys is not highly skewed. **`Dynamo`**'s design pattern assumes that even when there is a significant skew in the access distribution there are enough keys in the popular end of the distribution so that the load of handling popular keys can be spread across the nodes uniformly through partitioning. 
+
+In **`Dynamo`**, a node is considered to be "in-balance", if the node's request load deviates from the average load by a value less than a certain threshold (here $15\%$) otherwise the node was deemed "out-of-balance". In the below figure, you can see that the imbalance ration decreases with increasing load. For instance, during low loads the imbalance ratio is as high as $20\%$ and during high loads it is close to $10\%$. This can be explained by the fact that under high loads, a large number of popular keys are accessed and due to uniform distribution of keys the load is evenly distributed. 
+
+![](../../assets/Pasted%20image%2020261228153806.png)
+
+This section discusses how **`Dynamo`**'s partitioning scheme has evolved over time and its implications on load distribution.
+
+**Strategy 1: `T` random tokens per node and partition by token value:** This was the initial strategy deployed in production. In this scheme, each node is assigned `T` tokens. The tokens of all nodes are ordered according to their value in the hash space. Every two consecutive tokens define a range. The last token and the first token form a range that "wraps" around from the highest value to the lowest value in the hash space. Because the tokens are chosen randomly, the ranges vary in size. As nodes join and leave the system, the token set changes and consequently the ranges change. 
+
+While using this strategy, the following problems were encountered. First, when a new node joins the system, it needs to "steal" its key ranges from other nodes. Nodes that already have these key ranges have to scan their own persistence store to retrieve the required data. Second, when a node joins/leaves the system, the key ranges handled by many nodes changes and the Merkle trees for the new ranges need to be recalculated. Finally, there was no easy way to take a snapshot of the entire key space due to the randomness in key ranges, and this made the process of archival complicated. In this scheme, archiving the entire key space requires us to retrieve the keys from each node separately.
+
+The fundamental issue with this strategy is that the schemes for data partitioning and data placement are intertwined. For instance, in some cases, it is preferred to add more nodes to the system in order to handle an increase in request load. However, in this scenario, it is not possible to add nodes without affecting data partitioning. Ideally, it is desirable to use independent schemes for partitioning and placement.
+
+**Strategy 2: `T` random tokens per node and equal sized partitions:** In this strategy, the hash space is divided into `Q` equally sized partitions/ranges and each node is assigned `T` random tokens. `Q` is usually set such that `Q` >> `N` and `Q` >> `S*T`, where `S` is the number of nodes in the system. In this strategy, the tokens are only used to build the function that maps values in the hash space to the ordered lists of nodes and not to decide the partitioning. A partition is placed on the first `N` unique nodes that are encountered while walking the consistent hashing ring clockwise from the end of the partition. The primary advantages of this strategy are: (i) decoupling of partitioning and partition placement, and (ii) enabling the possibility of changing the placement scheme at runtime.
+
+**Strategy 3: `Q/S` tokens per node, equal sized partitions:** Similar to strategy 2, this strategy divides the hash space into Q equally sized partitions and the placement of partition is decoupled from the partitioning scheme. Moreover, each node is assigned Q/S tokens where S is the number of nodes in the system. When a node leaves the system, its tokens are randomly distributed to the remaining nodes such that these properties are preserved. Similarly, when a node joins the system it "steals" tokens from nodes in the system in a way that preserves these properties.
+
+### 6.3 Divergent Versions: When and How Many?
+
+Divergent versions of a data item arise in two scenarios: The first is when the system is facing failure scenarios such as node failures, data center failures, and network partitions. The second is when the system is handling a large number of concurrent writers to a single data items and multiple nodes end up coordinating the updates concurrently. From both a usability and efficiency perspective, it is preferred to keep the number of divergent versions at any given time as low as possible. If the versions cannot be syntactically reconciled based on vector clocks alone, they have to be passed to the business logic for semantic reconciliation. Semantic reconciliation introduces additional load on services, so it is desirable to minimize the need for it.
+
+Experience (from amazon) shows that the increase in the number of divergent versions is contributed not by failures but due to the increase in number of concurrent writes which are usually triggered by robots.
+
+### 6.4 Client-driven or Server-drive Coordination 
+
+As mentioned in Section 5, **`Dynamo`** has a request coordination component that uses a state machine to handle incoming requests. Client requests are uniformly assigned to nodes in the ring by a load balancer. Any **`Dynamo`** node can act as a coordinator for a read request. Write requests on the other hand will be coordinated by a node in the key's current preference list. This restriction is due to the fact that these preferred nodes have the added responsibility of creating new version stamp that casually subsumes the versions that has been updated by the write request. Note that if **`Dynamo`**'s versioning scheme is based on physical timestamps, any node can coordinate a write request.
+
+An alternative approach to request coordination is to move the state machine to the client nodes. In this scheme client applications use a library to perform request coordination locally. A client periodically picks a random Dynamo node and downloads its current view of Dynamo membership state. Using this information the client can determine which set of nodes form the preference list for any given key. Read requests can be coordinated at the client node thereby avoiding the extra network hop that is incurred if the request were assigned to a random Dynamo node by the load balancer. Writes will either be forwarded to a node in the key’s preference list or can be coordinated locally if Dynamo is using timestamps based versioning.
+
+An important advantage of the client-driven coordination approach is that a load balancer is no longer required to uniformly distribute client load which is implicitly guaranteed by the near uniform assignment of keys to the storage nodes. 
+
+The efficiency of this scheme is dependent on how fresh the membership information is at the client. Currently clients poll a random **`Dynamo`** node every 10 seconds for membership updates. A pull based approach was chosen over a push based one as the former scales better with large number of clients and requires very little state to be maintained at servers regarding clients. However, in case the client thinks that it has stale state, it will immediately refresh its membership information. 
+
+Results (in paper) shows that client-driven coordination is far better than server-driven.
+
+### 6.5 Balancing background vs. foreground tasks
+
+Each node performs different kinds of background tasks for replica synchronization and data handoff (either due to hinting or adding/removing nodes) in addition to its normal foreground put/get operations. In early production settings, these background tasks triggered the problem of resource contention and affected the performance of the regular put and get operations. To resolve this background jobs were given certain time slices during which they can perform their jobs. There is also a admission controller which monitors the behavior of resource accesses while executing a "foreground" put/get operation. If the foreground operation are taking too many resources, background operations slices are allocated to some other time. 
+
+---
+
